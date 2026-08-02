@@ -1,0 +1,15 @@
+# Binaries
+*.exe
+*.exe~
+remotework-agent
+remoteworkagent.exe
+agent-ui.exe
+
+# Local secrets / runtime config
+.env
+.env.*
+!.env.example
+agent_config.json
+.agent_tokens.json
+config/.agent_tokens.json
+*.log

@@ -3,6 +3,7 @@ package idle
 import (
 	"context"
 	"remoteworkagent/api"
+	"remoteworkagent/auth"
 	"remoteworkagent/config"
 	"remoteworkagent/tracker"
 	"time"
@@ -10,7 +11,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func StartIdleLoop(ctx context.Context, client *api.APIClient, cfg *config.AgentConfig, refreshToken string, interval time.Duration) {
+const idleReportThresholdSec = 60
+
+func StartIdleLoop(ctx context.Context, client *api.APIClient, cfg *config.AgentConfig, authMgr *auth.AuthManager, interval time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -18,11 +21,16 @@ func StartIdleLoop(ctx context.Context, client *api.APIClient, cfg *config.Agent
 			return
 		default:
 			idleSec, _ := tracker.GetIdleDuration()
+			if idleSec < idleReportThresholdSec {
+				time.Sleep(interval)
+				continue
+			}
 			payload := map[string]interface{}{
 				"deviceId":     cfg.DeviceID,
+				"userId":       cfg.UserID,
 				"idleDuration": idleSec,
 			}
-			resp, err := api.TryWithRefresh(client, cfg, "/api/v1/agent/idle", payload, refreshToken)
+			resp, err := api.TryWithRefresh(client, authMgr, "/api/v1/agent/idle", payload, "")
 			if err != nil {
 				logrus.WithError(err).Error("[Idle]")
 			} else {

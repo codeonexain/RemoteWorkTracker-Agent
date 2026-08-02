@@ -3,14 +3,20 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"remoteworkagent/api"
 	"remoteworkagent/auth"
 	"remoteworkagent/config"
 	"remoteworkagent/heartbeat"
 	"remoteworkagent/idle"
+	"remoteworkagent/localservice"
 	"remoteworkagent/models"
 	"remoteworkagent/tracker"
 	"runtime"
@@ -24,9 +30,6 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const (
-	baseURL = "http://localhost:3000"
-)
 
 type program struct {
 	ctx     context.Context
@@ -56,7 +59,6 @@ func isServiceControlArg(arg string) bool {
 func (p *program) Start(s service.Service) error {
 	logrus.Info("Service starting...")
 	p.ctx, p.cancel = context.WithCancel(context.Background())
-	p.flushCh = make(chan struct{})
 	p.wait.Add(1)
 	go p.run()
 	return nil
@@ -68,84 +70,180 @@ func (p *program) run() {
 		runDryRunLoops(p.ctx)
 		return
 	}
-	cfg, err := config.LoadConfig()
-	if err != nil {
-		logrus.WithError(err).Fatal("Failed to load config")
+	if exe, err := os.Executable(); err == nil {
+		config.SetConfigBaseDir(filepath.Dir(exe))
 	}
-	if cfg.UserID == "" && cfg.PairingCode == "" {
-		if err := promptAndSavePairingCode(cfg); err != nil {
-			logrus.WithError(err).Error("Agent onboarding incomplete")
-			return
-		}
-	}
-	authMgr, err := auth.NewAuthManager()
-	if err != nil {
-		logrus.WithError(err).Warn("No tokens found, will register device.")
-	}
-	if cfg.DeviceID == "" || (authMgr == nil || authMgr.GetAccessToken() == "") || (cfg.UserID == "" && cfg.PairingCode == "") {
-		deviceId := uuid.New().String()
-		userId := cfg.UserID
-		pairingCode := cfg.PairingCode
-		hostname, _ := os.Hostname()
-		regReq := api.RegisterRequest{
-			DeviceID:    deviceId,
-			UserID:      userId,
-			PairingCode: pairingCode,
-			Hostname:    hostname,
-			OS:          runtime.GOOS,
-		}
-		if regReq.UserID == "" && regReq.PairingCode == "" {
-			logrus.Error("Registration requires userId or pairingCode in agent_config.json")
-			return
-		}
-		logrus.WithFields(logrus.Fields{
-			"DeviceID":    regReq.DeviceID,
-			"UserID":      regReq.UserID,
-			"PairingCode": regReq.PairingCode,
-			"Hostname":    regReq.Hostname,
-			"OS":          regReq.OS,
-		}).Info("Registering device with payload")
-		regResp, err := api.RegisterDevice(baseURL, regReq)
-		if err != nil {
-			logrus.WithError(err).Fatal("Device registration failed")
-		}
-		cfg.DeviceID = regResp.DeviceID
-		cfg.UserID = regResp.UserID
-		cfg.PairingCode = ""
-		_ = config.SaveConfig(cfg)
 
-		cfg, _ = config.LoadConfig()
-		if authMgr == nil {
-			authMgr, _ = auth.NewAuthManager()
-		}
-		if authMgr != nil {
-			_ = authMgr.SaveTokens(regResp.AccessToken, regResp.RefreshToken)
-		} else {
-			logrus.Error("AuthManager is nil after registration; cannot save tokens. Agent will exit.")
+	cfg0, err := config.LoadConfig()
+	if err != nil {
+		cfg0 = &config.AgentConfig{}
+	}
+	base0 := config.ResolveBaseURL(cfg0)
+	localservice.UpdateIdentity(cfg0.DeviceID, cfg0.UserID, base0, false)
+	if err := localservice.Serve(p.ctx, localservice.DefaultAddr); err != nil {
+		logrus.WithError(err).Warn("Local status server (GET /status) could not start; agent UI live status will be unavailable")
+	}
+
+	logrus.Info("Agent service running; standby until paired (configure via agent-ui or agent_config.json)")
+
+	for {
+		if p.ctx.Err() != nil {
+			logrus.Info("Service stopped.")
 			return
 		}
+
+		cfg, err := config.LoadConfig()
+		if err != nil {
+			logrus.WithError(err).Error("Failed to load config; retry in 15s")
+			sleepOrDone(p.ctx, 15*time.Second)
+			continue
+		}
+		baseURL := config.ResolveBaseURL(cfg)
+
+		if os.Getenv("AGENT_STDIN_PAIRING") == "1" && cfg.UserID == "" && cfg.PairingCode == "" && service.Interactive() {
+			if err := promptAndSavePairingCode(cfg); err != nil {
+				logrus.WithError(err).Warn("stdin pairing skipped or failed")
+			}
+			continue
+		}
+
+		authMgr, _ := auth.NewAuthManager()
+		if err := maybeRegisterFromConfig(cfg, baseURL, authMgr); err != nil {
+			logrus.WithError(err).Warn("Registration failed")
+		}
+		cfg, _ = config.LoadConfig()
+		authMgr, _ = auth.NewAuthManager()
+		baseURL = config.ResolveBaseURL(cfg)
+
+		if !isPaired(cfg, authMgr.GetAccessToken()) {
+			localservice.UpdateIdentity(cfg.DeviceID, cfg.UserID, baseURL, false)
+			sleepOrDone(p.ctx, 10*time.Second)
+			continue
+		}
+
+		logrus.WithFields(logrus.Fields{"deviceId": cfg.DeviceID, "baseURL": baseURL}).Info("Agent paired; starting telemetry loops")
+
+		runPairedWork(p, cfg, baseURL, authMgr)
+
+		cfg2, err := config.LoadConfig()
+		if err != nil {
+			cfg2 = &config.AgentConfig{}
+		}
+		localservice.UpdateIdentity(cfg2.DeviceID, cfg2.UserID, config.ResolveBaseURL(cfg2), false)
+		logrus.Info("Telemetry stopped; standby (paired state cleared or logout)")
 	}
-	logrus.WithField("deviceId", cfg.DeviceID).Info("Agent initialized")
-	if authMgr == nil {
-		logrus.Error("AuthManager is nil after registration; cannot continue. Agent will exit.")
-		return
+}
+
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
+}
+
+func isPaired(cfg *config.AgentConfig, accessToken string) bool {
+	return strings.TrimSpace(cfg.UserID) != "" && strings.TrimSpace(accessToken) != ""
+}
+
+func canAttemptRegisterViaConfig(cfg *config.AgentConfig) bool {
+	return strings.TrimSpace(cfg.PairingCode) != ""
+}
+
+func maybeRegisterFromConfig(cfg *config.AgentConfig, baseURL string, authMgr *auth.AuthManager) error {
+	if isPaired(cfg, authMgr.GetAccessToken()) || !canAttemptRegisterViaConfig(cfg) {
+		return nil
+	}
+	return registerAgentDevice(cfg, baseURL, authMgr)
+}
+
+func registerAgentDevice(cfg *config.AgentConfig, baseURL string, authMgr *auth.AuthManager) error {
+	deviceID := cfg.DeviceID
+	if deviceID == "" {
+		deviceID = uuid.New().String()
+	}
+	pairingCode := strings.ToUpper(strings.TrimSpace(cfg.PairingCode))
+	if pairingCode == "" {
+		return errors.New("register: pairingCode is required (userId-only registration is not supported)")
+	}
+	hostname, _ := os.Hostname()
+	regReq := api.RegisterRequest{
+		DeviceID:    deviceID,
+		PairingCode: pairingCode,
+		Hostname:    hostname,
+		OS:          runtime.GOOS,
+	}
+	logrus.WithFields(logrus.Fields{
+		"DeviceID": regReq.DeviceID, "PairingCode": regReq.PairingCode,
+	}).Info("Registering device with pairing code")
+	regResp, err := api.RegisterDevice(baseURL, regReq)
+	if err != nil {
+		return err
+	}
+	cfg.DeviceID = regResp.DeviceID
+	cfg.UserID = regResp.UserID
+	cfg.PairingCode = ""
+	if err := config.SaveConfig(cfg); err != nil {
+		return err
+	}
+	if err := authMgr.SaveTokens(regResp.AccessToken, regResp.RefreshToken); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runPairedWork(p *program, cfg *config.AgentConfig, baseURL string, authMgr *auth.AuthManager) {
+	loopsCtx, cancelLoops := context.WithCancel(p.ctx)
+	defer cancelLoops()
+
+	p.flushCh = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopsCtx.Done():
+				return
+			case <-ticker.C:
+				c2, err := config.LoadConfig()
+				if err != nil {
+					continue
+				}
+				a2, _ := auth.NewAuthManager()
+				if !isPaired(c2, a2.GetAccessToken()) {
+					cancelLoops()
+					return
+				}
+			}
+		}
+	}()
+
 	client := api.NewAPIClient(baseURL, authMgr.GetAccessToken())
-	p.wait.Add(3)
+	localservice.UpdateIdentity(cfg.DeviceID, cfg.UserID, baseURL, true)
+
 	go func() {
-		defer p.wait.Done()
-		heartbeat.StartHeartbeatLoop(p.ctx, client, cfg, authMgr.GetAccessToken(), 30*time.Second)
+		defer wg.Done()
+		heartbeat.StartHeartbeatLoop(loopsCtx, client, cfg, authMgr, 30*time.Second)
 	}()
-	go func() { defer p.wait.Done(); activityLoop(p.ctx, client, cfg, authMgr, p.flushCh) }()
 	go func() {
-		defer p.wait.Done()
-		idle.StartIdleLoop(p.ctx, client, cfg, authMgr.GetAccessToken(), 20*time.Second)
+		defer wg.Done()
+		activityLoop(loopsCtx, client, cfg, authMgr, p.flushCh)
 	}()
-	<-p.ctx.Done()
-	logrus.Info("Service context cancelled, waiting for loops to finish...")
+	go func() {
+		defer wg.Done()
+		idle.StartIdleLoop(loopsCtx, client, cfg, authMgr, 20*time.Second)
+	}()
+
+	wg.Wait()
+	logrus.Info("Waiting for loops to finish after cancel...")
 	close(p.flushCh)
-	p.wait.Wait()
-	logrus.Info("Service stopped.")
 }
 
 func runDryRunLoops(ctx context.Context) {
@@ -293,25 +391,6 @@ func promptAndSavePairingCode(cfg *config.AgentConfig) error {
 	return nil
 }
 
-func tryWithRefresh(client *api.APIClient, endpoint string, payload map[string]interface{}, refreshToken string) ([]byte, error) {
-	resp, err := client.Post(endpoint, payload)
-	if err != nil && isUnauthorized(err) && refreshToken != "" {
-		refreshResp, rerr := api.RefreshToken(baseURL, refreshToken)
-		if rerr != nil {
-			return nil, errors.New("token refresh failed: " + rerr.Error())
-		}
-		_ = config.SaveTokens(refreshResp.AccessToken, refreshResp.RefreshToken)
-		client.AccessToken = refreshResp.AccessToken
-		return client.Post(endpoint, payload)
-	}
-	return resp, err
-}
-func isUnauthorized(err error) bool {
-	return err != nil && (contains(err.Error(), "401") || contains(err.Error(), "unauthorized"))
-}
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || (len(s) > len(substr) && (s[:len(substr)] == substr || contains(s[1:], substr))))
-}
 func activityLoop(ctx context.Context, client *api.APIClient, cfg *config.AgentConfig, authMgr *auth.AuthManager, flushCh chan struct{}) {
 	var lastTitle string
 	var startTime time.Time
@@ -319,10 +398,11 @@ func activityLoop(ctx context.Context, client *api.APIClient, cfg *config.AgentC
 	var mu sync.Mutex
 	batchInterval := 30 * time.Second
 	flush := func() {
+		mu.Lock()
 		if len(batch) == 0 {
+			mu.Unlock()
 			return
 		}
-		mu.Lock()
 		toSend := make([]models.ActivityLog, len(batch))
 		copy(toSend, batch)
 		batch = nil
@@ -330,12 +410,19 @@ func activityLoop(ctx context.Context, client *api.APIClient, cfg *config.AgentC
 		payload := map[string]interface{}{
 			"activities": toSend,
 		}
-		resp, err := api.TryWithRefresh(client, cfg, "/api/v1/agent/activity", payload, authMgr.GetAccessToken())
+		raw, _ := json.Marshal(toSend)
+		sum := sha256.Sum256(raw)
+		idemKey := fmt.Sprintf("act-%s-%s", cfg.DeviceID, hex.EncodeToString(sum[:8]))
+		headers := map[string]string{"Idempotency-Key": idemKey}
+		resp, err := api.TryWithRefreshHeaders(client, authMgr, "/api/v1/agent/activity", payload, "", headers)
 		if err != nil {
 			logrus.WithError(err).Error("[Activity Batch] Error:")
-		} else {
-			logrus.WithField("response", string(resp)).Info("[Activity Batch] Success:")
+			mu.Lock()
+			batch = append(toSend, batch...)
+			mu.Unlock()
+			return
 		}
+		logrus.WithField("response", string(resp)).Info("[Activity Batch] Success:")
 	}
 	go func() {
 		ticker := time.NewTicker(batchInterval)

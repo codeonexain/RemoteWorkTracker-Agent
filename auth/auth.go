@@ -50,3 +50,18 @@ func (a *AuthManager) GetAccessToken() string {
 	defer a.mu.Unlock()
 	return a.AccessToken
 }
+
+func (a *AuthManager) GetRefreshToken() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.RefreshToken
+}
+
+// ClearStoredTokens removes device tokens from the OS store and clears in-memory tokens.
+func (a *AuthManager) ClearStoredTokens() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.AccessToken = ""
+	a.RefreshToken = ""
+	return config.DeleteTokens()
+}

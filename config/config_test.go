@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -30,6 +31,34 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	}
 	if loaded.DeviceID != cfg.DeviceID || loaded.UserID != cfg.UserID {
 		t.Errorf("Loaded config mismatch: got %+v, want %+v", loaded, cfg)
+	}
+}
+
+func TestLoadConfigClearsLegacySampleUserID(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() { SetConfigBaseDir("") })
+	SetConfigBaseDir(dir)
+	raw := []byte(`{"deviceId":"","userId":"` + legacySampleUserID + `","pairingCode":"ABCD1234","baseUrl":""}`)
+	if err := os.WriteFile(filepath.Join(dir, configFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UserID != "" {
+		t.Fatalf("expected empty userId, got %q", cfg.UserID)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, configFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved AgentConfig
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.UserID != "" {
+		t.Fatalf("persisted config still had userId: %q", saved.UserID)
 	}
 }
 

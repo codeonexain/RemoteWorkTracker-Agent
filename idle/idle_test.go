@@ -2,6 +2,7 @@ package idle
 
 import (
 	"context"
+	"net/http"
 	"remoteworkagent/api"
 	"remoteworkagent/config"
 	"testing"
@@ -10,19 +11,21 @@ import (
 
 func TestStartIdleLoop_Stop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	client := api.NewAPIClient("http://localhost:3000", "token")
+	client := api.NewAPIClient("http://127.0.0.1:1", "token")
+	client.MaxRetries = 1
+	client.Client = &http.Client{Timeout: 50 * time.Millisecond}
 	cfg := &config.AgentConfig{DeviceID: "dev", UserID: "user"}
 	stopped := make(chan struct{})
 	go func() {
-		StartIdleLoop(ctx, client, cfg, "refresh", 10*time.Millisecond)
+		StartIdleLoop(ctx, client, cfg, nil, 10*time.Millisecond)
 		close(stopped)
 	}()
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	cancel()
 	select {
 	case <-stopped:
 		// Success
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Error("Idle loop did not stop in time")
 	}
 }

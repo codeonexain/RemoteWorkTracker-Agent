@@ -10,8 +10,7 @@ import (
 
 type RegisterRequest struct {
 	DeviceID    string `json:"deviceId"`
-	UserID      string `json:"userId,omitempty"`
-	PairingCode string `json:"pairingCode,omitempty"`
+	PairingCode string `json:"pairingCode"`
 	Hostname    string `json:"hostname"`
 	OS          string `json:"os"`
 }
